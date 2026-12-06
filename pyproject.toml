@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cold-weld-dash"
+version = "0.1.1"
+description = "A local web dashboard for Cold Weld: runs, incident reports, the approval queue, the audit chain, canaries and Lebel decoys"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = []  # Cold Weld itself, installed from its GitHub repository; checked at start
+
+[project.scripts]
+cold-weld-dash = "cold_weld_dash.__main__:main"
+
+[tool.setuptools]
+packages = ["cold_weld_dash"]
+
+[tool.setuptools.package-data]
+cold_weld_dash = ["style.css"]
