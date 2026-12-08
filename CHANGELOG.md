@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.2
+
+Fixed
+- A HEAD request on the login link used it up, so a link preview, or a terminal checking the link, locked you out
+  before you clicked it. HEAD now leaves the link alone.
+- The audit log showed only nine chosen fields, so canary hits, unattended runs, heartbeats and storage deletions
+  read "-". Each line now shows every field Cold Weld wrote, the ones that say what happened first, leaving out
+  empty values, hashes and false flags other than `ok`.
+- A second click on Approve while the first approval's tool was still running showed Cold Weld's "already approved"
+  error in place of the first one's output. The second click now says the action is already being decided.
+- A negative Content-Length made a request wait until the connection closed; it is now a 400.
+
+Added
+- A canary seen on many lines in one scan says how many (Cold Weld 0.22.5 counts them), and a run shows tool calls
+  that were not run (0.22.4 records them). Older Cold Weld versions show neither, as before.
+- `.gitignore` and the GitHub Actions test workflow, missing from the first upload.
+
 ## 0.1.1
 
 Fixed
