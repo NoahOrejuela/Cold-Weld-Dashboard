@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 import cold_weld
-from cold_weld import unattended as u
+from cold_weld import canary, unattended as u
 from cold_weld.model import Call, Reply
 
 from cold_weld_dash import data, server
@@ -149,14 +149,16 @@ class Robustness(Live):
         self.assertNotIn("awaiting the next w", body)  # not a time, so no time column cut it short
 
     def test_a_malformed_content_length_is_a_bad_request(self):
-        conn = http.client.HTTPConnection(*self.dash.httpd.server_address[:2], timeout=10)
-        conn.putrequest("POST", f"/queue/{self.q['id']}/deny", skip_host=True)
-        for k, v in (("Host", self.host), ("Cookie", f"{self.dash.cookie}={self.login()}"),
-                     ("Origin", f"http://{self.host}"), ("Content-Length", "lots")):
-            conn.putheader(k, v)
-        conn.endheaders()
-        self.assertEqual(conn.getresponse().status, 400)
-        conn.close()
+        cookie = self.login()
+        for length in ("lots", "-1"):  # -1 would have read until the connection closed: a hung request
+            conn = http.client.HTTPConnection(*self.dash.httpd.server_address[:2], timeout=10)
+            conn.putrequest("POST", f"/queue/{self.q['id']}/deny", skip_host=True)
+            for k, v in (("Host", self.host), ("Cookie", f"{self.dash.cookie}={cookie}"),
+                         ("Origin", f"http://{self.host}"), ("Content-Length", length)):
+                conn.putheader(k, v)
+            conn.endheaders()
+            self.assertEqual(conn.getresponse().status, 400, length)
+            conn.close()
         self.assertEqual(self.status_of()["status"], "pending")
 
     def test_times_are_shown_in_utc_whatever_offset_they_were_written_with(self):
@@ -192,6 +194,11 @@ class Login(Live):
             jar[name] = value
         cookies = "; ".join(f"{k}={v}" for k, v in jar.items())
         self.assertEqual(self.request("GET", "/", cookie=cookies)[0], 200)  # still in after logging in to the other
+
+    def test_a_head_request_such_as_a_link_preview_does_not_use_up_the_link(self):
+        token = self.dash.login_token
+        self.assertEqual(self.request("HEAD", f"/login?token={token}")[0], 200)
+        self.assertEqual(self.request("GET", f"/login?token={token}")[0], 303)  # the person's click still works
 
     def test_opening_the_link_again_when_already_in_goes_to_the_overview(self):
         cookie = self.login()
@@ -234,6 +241,16 @@ class Decisions(Live):
         self.assertTrue(any(r["event"] == "queue_approved" and r["by"] == "ana (cold-weld-dash)" for r in rows))
         self.assertEqual(self.post("approve", cookie)[0], 409)  # already decided: nothing runs twice
 
+    def test_a_second_click_while_the_first_decision_runs_says_so_and_runs_nothing(self):
+        cookie = self.login()
+        self.dash.deciding.add(self.q["id"])  # the first click's approved tool is still running
+        status, _, body = self.post("approve", cookie)
+        self.assertEqual(status, 409)
+        self.assertIn("already being decided", body)
+        self.assertEqual(self.status_of()["status"], "pending")
+        self.dash.deciding.clear()
+        self.assertEqual(self.post("deny", cookie)[0], 200)  # and the guard lets go afterwards
+
     def test_deny_runs_nothing(self):
         cookie = self.login()
         self.assertEqual(self.post("deny", cookie)[0], 200)
@@ -261,6 +278,34 @@ class Escaping(Live):
         self.assertNotIn("<thead>", md)  # the IR's facts table has an empty header row
         self.assertIn("<li><code>x ` &lt;i&gt;y&lt;/i&gt;</code> and ![i](u)</li>", md)
 
+
+class WhatColdWeldRecorded(Live):
+    def test_every_audit_event_shows_what_cold_weld_wrote_not_a_dash(self):
+        canary.issue(self.paths.state, "CWDASH123456", source="operator")
+        (self.paths.operator / "watch.toml").write_text('sources = ["logs/*.log"]\n')
+        (self.paths.operator / "logs").mkdir(exist_ok=True)
+        (self.paths.operator / "logs" / "web.log").write_text("GET /?k=CWDASH123456\n" * 3)
+        canary.scan(self.paths.state, self.paths.operator)
+        body = self.request("GET", "/audit", cookie=self.login())[2]
+        self.assertIn("canary CWDASH123456; file ", body)
+        self.assertIn("repeats 2", body)
+        self.assertIn("alert a1; rule canary-hit; verdict suspicious", body)  # the unattended run
+        self.assertNotIn("<td>-</td>", body)
+        self.assertNotIn("_sha256", body)
+        self.assertNotIn("error false", body)
+        self.assertIn("ok false", body)  # the queued write_rule did not run: that false is information
+
+    def test_the_overview_counts_a_replayed_canary_and_tool_calls_that_did_not_run(self):
+        canary.issue(self.paths.state, "CWDASH123456", source="operator")
+        (self.paths.operator / "watch.toml").write_text('sources = ["logs/*.log"]\n')
+        (self.paths.operator / "logs").mkdir(exist_ok=True)
+        (self.paths.operator / "logs" / "web.log").write_text("GET /?k=CWDASH123456\n" * 300)
+        canary.scan(self.paths.state, self.paths.operator)
+        twin = self.paths.state / "runs" / f"{data.runs(self.paths)[0]['id']}.json"
+        twin.write_text(json.dumps({**json.loads(twin.read_text()), "dropped": 2}))  # as Cold Weld 0.22.4 writes it
+        body = self.request("GET", "/", cookie=self.login())[2]
+        self.assertIn("and on 299 more lines in that scan", body)
+        self.assertIn("2 tool calls not run", body)
 
 class Summaries(unittest.TestCase):
     def test_a_hit_line_reads_as_what_happened(self):

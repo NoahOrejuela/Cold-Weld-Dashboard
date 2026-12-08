@@ -61,7 +61,8 @@ def runs(p: Paths, limit: int = 25) -> list[dict]:
                     "verdict": bench.stated_verdict(rec.get("report", "")) or "none",
                     "task": _clip((rec.get("task") or "").strip().splitlines()[0] if rec.get("task") else "", 140),
                     "queued": rec.get("queued", 0), "tool_errors": rec.get("tool_errors", 0),
-                    "error": rec.get("error", ""), "findings": len(rec.get("findings", []))})
+                    "error": rec.get("error", ""), "findings": len(rec.get("findings", [])),
+                    "dropped": rec.get("dropped", 0)})
     return out
 
 

@@ -149,6 +149,7 @@ class Dash:
                              "(for another machine, use an SSH tunnel: ssh -L 8765:127.0.0.1:8765 HOST)")
         self.paths, self.who, self.log = paths, who.strip(), log
         self.login_token, self.sessions, self.lock = secrets.token_urlsafe(24), {}, threading.Lock()
+        self.deciding: set[str] = set()  # actions whose approve or deny is running now
         handler = type("Handler", (Handler,), {"dash": self})
         server_class = type("Server", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6 if addr.version == 6 else socket.AF_INET,
                                                                  "daemon_threads": True})
@@ -229,6 +230,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         url = urlsplit(self.path)
         if url.path == "/login":
+            if self.command == "HEAD":  # a link preview or a terminal checking the link: it must not use it up
+                self.send(200, b"", "text/plain")
+                return None
             if self.session():  # the link opened again in a browser that is already in
                 self.send(303, b"", headers={"Location": "/"})
                 return None
@@ -293,6 +297,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             size = int(self.headers.get("Content-Length") or 0)
         except ValueError:
+            size = -1
+        if size < 0:  # read(-1) would wait for the connection to close
             return self.fail(400, "Malformed request.")
         form = parse_qs(self.rfile.read(min(size, 4096)).decode("utf-8", "replace"))
         if not hmac.compare_digest(form.get("csrf", [""])[0].encode(), self.dash.sessions[sid].encode()):
@@ -306,7 +312,16 @@ class Handler(BaseHTTPRequestHandler):
         qid, verb = parts[1], parts[2]
         if qid not in data.pending_ids(self.dash.paths):
             return self.fail(409, f"{qid} is not pending any more. See the queue for what happened to it.")
-        ok, out = self.dash.decide(qid, verb == "approve")
+        with self.dash.lock:
+            busy = qid in self.dash.deciding
+            self.dash.deciding.add(qid)
+        if busy:  # a second click while an approved tool runs: Cold Weld would refuse it, and its page would hide
+            return self.fail(409, f"{qid} is already being decided. The queue shows the outcome once it finishes.")
+        try:  # the first one's output
+            ok, out = self.dash.decide(qid, verb == "approve")
+        finally:
+            with self.dash.lock:
+                self.dash.deciding.discard(qid)
         self.page("Decision", tag("section",
                                   tag("h1", f"{'Approved' if verb == 'approve' else 'Denied'}: {qid}" if ok else
                                       f"{qid}: cold-weld reported a problem"),
@@ -398,7 +413,8 @@ def overview(dash: Dash, csrf: str) -> Safe:
     found = data.canary_hits(p)
     hits = tag("ul", *(tag("li", tag("span", h["what"], class_="line"),
                              tag("span", "Found ", when(h.get("ts")), f" in {Path(str(h.get('file', ''))).name}, "
-                                 f"canary {h.get('canary', '?')}", class_="meta")) for h in found),
+                                 f"canary {h.get('canary', '?')}" + (f", and on {_n(h['repeats'], 'more line')} in "
+                                 "that scan" if h.get("repeats") else ""), class_="meta")) for h in found),
                class_="hits") if found else tag("p", "No canary has come back.", class_="empty")
     return join(needs,
                 tag("div", tag("section", tag("h2", "Status"), facts), tag("section", tag("h2", "Decoys"), decoys),
@@ -412,6 +428,7 @@ def runs_table(p: data.Paths) -> Safe:
     for r in data.runs(p):
         problems = ", ".join(x for x in (f"{r['tool_errors']} tool errors" if r["tool_errors"] else "",
                                          f"{r['findings']} check findings" if r["findings"] else "",
+                                         f"{_n(r['dropped'], 'tool call')} not run" if r["dropped"] else "",
                                          "stopped early" if r["error"] else "") if x) or "-"
         rows.append([tag("a", r["stamp"], href=f"/runs/{r['id']}"), r["temperament"],
                      tag("span", r["verdict"], class_="verdict " + VERDICT_CLASS.get(r["verdict"], "")),
@@ -441,13 +458,29 @@ def queue_page(dash: Dash, csrf: str) -> Safe:
                 tag("section", tag("h2", "Recently decided"), history))
 
 
+AUDIT_FIRST = ("tool", "args", "decision", "approval", "ok", "by", "id", "alert", "rule", "verdict", "canary",
+               "file", "repeats", "why", "note", "error")
+AUDIT_HIDE = {"ts", "event", "prev"}  # the time and event have columns; prev is the chain
+
+
+def audit_details(r: dict) -> str:
+    """Every field Cold Weld wrote, so a new kind of event is never a blank row: the ones that say what happened first,
+    and nothing that is empty, a hash, or false (`error false`, `dry_run false`), except `ok false`, which matters."""
+    keys = [k for k in AUDIT_FIRST if k in r] + [k for k in r if k not in AUDIT_FIRST]
+    parts = []
+    for k in keys:
+        v = r[k]
+        if k in AUDIT_HIDE or k.endswith("_sha256") or v in (None, "", [], {}) or (v is False and k != "ok"):
+            continue
+        parts.append(f"{k} {data._clip(v if isinstance(v, str) else json.dumps(v), 160)}")
+    return "; ".join(parts) or "-"
+
+
 def audit_page(p: data.Paths) -> Safe:
     chain, rows = data.audit(p)
     status = tag("p", (f"The chain is intact. Head {chain['head']}" if chain["head"] else "No entries yet.")
                  if chain["ok"] else
                  f"The chain is BROKEN: {chain['message']}", class_="chain " + ("ok" if chain["ok"] else "bad"))
-    keep = ("tool", "decision", "approval", "by", "id", "round", "temperament", "reason", "note")
-    lines = [[when(r.get("ts")), tag("strong", r.get("event", "?")),
-              "; ".join(f"{k} {r[k]}" for k in keep if r.get(k) not in (None, "")) or "-"] for r in rows]
+    lines = [[when(r.get("ts")), tag("strong", r.get("event", "?")), audit_details(r)] for r in rows]
     return join(tag("section", tag("h1", "Audit log"), status, table(["When", "Event", "Details"], lines,
                                                                     "The audit log is empty.")))

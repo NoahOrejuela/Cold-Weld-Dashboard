@@ -1,0 +1,35 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NoahOrejuela/Cold-Weld
+          path: cold-weld-src
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # Standard library only; Cold Weld comes from its own repository, as it does for an operator.
+      - name: Install Cold Weld and the dashboard
+        run: python -m pip install ./cold-weld-src/cold-weld .
+      - name: Tests
+        run: python -W error::ResourceWarning -m unittest discover -s tests
+      - name: Starts and refuses a non-loopback address
+        run: |
+          mkdir /tmp/cw && cd /tmp/cw && cold-weld init > /dev/null
+          ! cold-weld-dash --host 0.0.0.0 2> err.txt
+          grep -q "not a loopback address" err.txt
